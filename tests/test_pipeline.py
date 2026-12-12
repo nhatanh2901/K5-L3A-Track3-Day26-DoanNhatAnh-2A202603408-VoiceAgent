@@ -10,7 +10,7 @@ import pytest
 
 from voice_agent.config import load_config
 from voice_agent.prompts import build_system_prompt
-from voice_agent.services import build_llm, build_stt, build_tts, build_vad
+from voice_agent.services import build_gemini_live, build_llm, build_stt, build_tts, build_vad
 from voice_agent.tools import SEARCH_KNOWLEDGE, knowledge_tool_schema, make_knowledge_handler
 
 
@@ -91,3 +91,29 @@ def test_system_prompt_enforces_voice_and_grounding(base_env):
     assert "Mai" in prompt
     assert SEARCH_KNOWLEDGE in prompt
     assert "markdown" in prompt
+
+
+def test_gemini_live_service_and_tool_registration(base_env):
+    from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
+
+    from voice_agent.knowledge import KnowledgeBase
+
+    cfg = load_config(
+        {
+            **base_env,
+            "OPENAI_API_KEY": "",
+            "GEMINI_API_KEY": "AIza-test-key",
+            "LLM_PROVIDER": "gemini_live",
+            "LLM_MODEL": "",
+            "STT_PROVIDER": "gemini_live",
+            "TTS_PROVIDER": "gemini_live",
+            "TTS_VOICE": "Aoede",
+        }
+    )
+    cfg.validate()
+    tools = ToolsSchema(standard_tools=[knowledge_tool_schema()])
+    llm = build_gemini_live(cfg, build_system_prompt(cfg), tools=tools)
+    assert type(llm).__name__ == "GeminiLiveLLMService"
+    kb = KnowledgeBase.from_file(cfg.knowledge_path)
+    llm.register_function(SEARCH_KNOWLEDGE, make_knowledge_handler(kb, cfg))
+    assert llm.has_function(SEARCH_KNOWLEDGE)

@@ -11,6 +11,7 @@ Mở:    http://localhost:7860/client
 from __future__ import annotations
 
 import os
+import sys
 import uuid
 
 from loguru import logger
@@ -32,7 +33,7 @@ from pipecat.workers.runner import WorkerRunner
 from .config import AgentConfig, load_config
 from .knowledge import KnowledgeBase
 from .prompts import build_system_prompt
-from .services import build_llm, build_stt, build_tts, build_vad
+from .services import build_gemini_live, build_llm, build_stt, build_tts, build_vad
 from .tools import SEARCH_KNOWLEDGE, knowledge_tool_schema, make_knowledge_handler
 from .transcript import TranscriptLogger
 
@@ -43,12 +44,17 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments, cfg: A
     kb = KnowledgeBase.from_file(cfg.knowledge_path)
     logger.info("Session {} | KB {} mục | {}", session_id, len(kb), cfg.summary())
 
-    stt = build_stt(cfg)
-    llm = build_llm(cfg, build_system_prompt(cfg))
-    tts = build_tts(cfg)
+    tools = ToolsSchema(standard_tools=[knowledge_tool_schema()])
+    is_realtime = cfg.llm_provider == "gemini_live"
+    if is_realtime:
+        llm = build_gemini_live(cfg, build_system_prompt(cfg), tools=tools)
+    else:
+        stt = build_stt(cfg)
+        llm = build_llm(cfg, build_system_prompt(cfg))
+        tts = build_tts(cfg)
     llm.register_function(SEARCH_KNOWLEDGE, make_knowledge_handler(kb, cfg))
 
-    context = LLMContext(tools=ToolsSchema(standard_tools=[knowledge_tool_schema()]))
+    context = LLMContext(tools=tools)
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
         context,
         user_params=LLMUserAggregatorParams(
@@ -58,8 +64,10 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments, cfg: A
         ),
     )
 
-    pipeline = Pipeline(
-        [
+    stages = (
+        [transport.input(), user_aggregator, llm, transport.output(), assistant_aggregator]
+        if is_realtime
+        else [
             transport.input(),
             stt,
             user_aggregator,
@@ -69,6 +77,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments, cfg: A
             assistant_aggregator,
         ]
     )
+    pipeline = Pipeline(stages)
 
     worker = PipelineWorker(
         pipeline,
@@ -88,14 +97,17 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments, cfg: A
 
     @worker.rtvi.event_handler("on_client_ready")
     async def on_client_ready(rtvi):
-        if cfg.greeting:
+        if cfg.greeting and not is_realtime:
             context.add_message({"role": "assistant", "content": cfg.greeting})
             transcript.write("assistant", cfg.greeting, greeting=True)
             await worker.queue_frames([TTSSpeakFrame(cfg.greeting)])
         else:
-            context.add_message(
-                {"role": "developer", "content": "Hãy chào và giới thiệu bản thân trong một câu."}
+            prompt = (
+                f"Hãy chào người dùng đúng nguyên văn câu sau: {cfg.greeting}"
+                if cfg.greeting
+                else "Hãy chào và giới thiệu bản thân trong một câu."
             )
+            context.add_message({"role": "developer", "content": prompt})
             await worker.queue_frames([LLMRunFrame()])
 
     @transport.event_handler("on_client_connected")
@@ -125,6 +137,10 @@ if __name__ == "__main__":
     # Pipecat runner nạp .env với override=True khi import, làm mất biến đặt trên dòng lệnh
     # (vd: KNOWLEDGE_PATH=... voice-agent run). Khôi phục để biến shell luôn được ưu tiên.
     shell_env = dict(os.environ)
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure:
+            reconfigure(encoding="utf-8", errors="replace")
     from pipecat.runner.run import main
 
     os.environ.update(shell_env)
